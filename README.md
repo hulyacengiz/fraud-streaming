@@ -27,7 +27,7 @@ creditcard.csv ──► Producer ──► Kafka (3 brokers, KRaft) ──┬�
 | `spark/` | Spark Docker image (Phase 2) + streaming consumer (Group A, Phase 4) | 2 ✅ / 4 ✅ |
 | `db/` | PostgreSQL schema (`predictions`, `raw_events`) | 4 ✅ |
 | `producer/` | CSV → Kafka JSON producer | 3 ✅ |
-| `dashboard/` | Live dashboard | 5 |
+| `grafana/` | Grafana data source + "Fraud Monitor" dashboard (provisioned) | 5 ✅ |
 | `archiver/` | Raw event archive consumer (Group B) | 6 |
 
 ## Getting started
@@ -81,6 +81,13 @@ python producer/producer.py --rate 20       # in a second terminal
 - Query the results:
   `docker exec -it postgres psql -U fraud -d fraud -c "SELECT count(*), sum(prediction) FROM predictions;"`
 
+### 7. Live dashboard (Phase 5)
+```bash
+docker compose up -d grafana
+```
+Open http://localhost:3001 — the **Fraud Monitor** dashboard opens directly (refreshes every 5 s).
+Log in with `admin` / `admin` only if you want to edit panels.
+
 ### Stopping
 ```bash
 docker compose down        # keeps Kafka data
@@ -98,4 +105,5 @@ docker compose down -v     # also deletes Kafka data
 |---|---|
 | Kafka UI | http://localhost:8090 |
 | Spark UI | http://localhost:4040 |
+| Grafana | http://localhost:3001 (`admin` / `admin`) |
 | PostgreSQL | `localhost:5433`, database/user/password `fraud` (local development only) |

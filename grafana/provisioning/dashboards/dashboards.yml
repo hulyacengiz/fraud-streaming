@@ -1,0 +1,11 @@
+# Loads every dashboard JSON file from /var/lib/grafana/dashboards (mounted from grafana/dashboards).
+apiVersion: 1
+
+providers:
+  - name: fraud-dashboards
+    folder: Fraud Detection
+    type: file
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

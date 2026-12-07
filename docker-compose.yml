@@ -163,6 +163,30 @@ services:
         pyspark-shell
     command: ["python", "spark/stream_job.py"]
 
+  # Phase 5: live dashboard. Data source + dashboard are provisioned from ./grafana (no manual setup)
+  grafana:
+    image: grafana/grafana-oss:11.4.0
+    container_name: fraud-grafana
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    ports:
+      - "3001:3000"     # 3001 on the host (3000 is often taken by local dev servers)
+    environment:
+      PG_DB: ${PG_DB}
+      PG_USER: ${PG_USER}
+      PG_PASSWORD: ${PG_PASSWORD}
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"            # open the dashboard without logging in
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/fraud-monitor.json
+      GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 5s
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
 volumes:
   kafka1-data:
   kafka2-data:
@@ -170,3 +194,4 @@ volumes:
   pg-data:
   spark-ivy:
   spark-checkpoints:
+  grafana-data:
