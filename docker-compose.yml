@@ -113,7 +113,60 @@ services:
       PYSPARK_SUBMIT_ARGS: "--driver-memory 3g pyspark-shell"
     command: ["python", "model/train.py"]
 
+  # Results store: predictions (Group A) + raw_events (Group B). Tables are created by db/init.sql
+  postgres:
+    image: postgres:17
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${PG_DB}
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+    ports:
+      - "5433:5432"     # 5433 on the host to avoid clashing with a local PostgreSQL
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # Phase 4: Spark Structured Streaming consumer (Consumer Group A) -> scores events, writes to PostgreSQL
+  spark-streaming:
+    build: ./spark
+    image: fraud-spark:latest
+    container_name: spark-streaming
+    restart: on-failure
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    working_dir: /app
+    ports:
+      - "4040:4040"     # Spark UI
+    volumes:
+      - ./:/app
+      - spark-ivy:/opt/ivy                  # cache for downloaded connector jars
+      - spark-checkpoints:/checkpoints      # streaming offsets/state
+    environment:
+      KAFKA_BOOTSTRAP: kafka-1:19092,kafka-2:19092,kafka-3:19092
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      STARTING_OFFSETS: latest
+      PG_URL: jdbc:postgresql://postgres:5432/${PG_DB}
+      PG_USER: ${PG_USER}
+      PG_PASSWORD: ${PG_PASSWORD}
+      PYSPARK_SUBMIT_ARGS: >-
+        --driver-memory 2g
+        --conf spark.jars.ivy=/opt/ivy
+        --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.4,org.postgresql:postgresql:42.7.9
+        pyspark-shell
+    command: ["python", "spark/stream_job.py"]
+
 volumes:
   kafka1-data:
   kafka2-data:
   kafka3-data:
+  pg-data:
+  spark-ivy:
+  spark-checkpoints:

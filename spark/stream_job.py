@@ -1,0 +1,138 @@
+"""Phase 4 — Spark Structured Streaming consumer (Consumer Group A).
+
+Pipeline for every micro-batch (every 5 seconds):
+  Kafka "events" --readStream--> parse JSON into columns --> MLlib pipeline (pre-processing + model)
+  --> fraud_probability + prediction --foreachBatch--> PostgreSQL table "predictions" (+ console summary)
+
+The pre-processing steps live inside the saved pipeline (models/fraud_pipeline), so streaming data
+is transformed exactly like the training data. The decision threshold is read from models/metrics.json.
+
+Runs as the "spark-streaming" service:  docker compose up -d spark-streaming
+"""
+import json
+import os
+from pathlib import Path
+
+from pyspark.ml import PipelineModel
+from pyspark.ml.functions import vector_to_array
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
+
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_DIR = ROOT / "models" / "fraud_pipeline"
+METRICS_JSON = ROOT / "models" / "metrics.json"
+
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "kafka-1:19092,kafka-2:19092,kafka-3:19092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "events")
+STARTING_OFFSETS = os.getenv("STARTING_OFFSETS", "latest")      # "latest" or "earliest"
+TRIGGER = os.getenv("TRIGGER_INTERVAL", "5 seconds")
+CHECKPOINT = os.getenv("CHECKPOINT_DIR", "/checkpoints/predictions")
+PG_URL = os.getenv("PG_URL", "jdbc:postgresql://postgres:5432/fraud")
+PG_PROPS = {"user": os.getenv("PG_USER", "fraud"), "password": os.getenv("PG_PASSWORD", "fraud"),
+            "driver": "org.postgresql.Driver"}
+
+V_COLS = [f"V{i}" for i in range(1, 29)]
+EVENT_SCHEMA = StructType(
+    [StructField("tx_id", StringType()), StructField("event_time", StringType()),
+     StructField("Time", DoubleType())]
+    + [StructField(c, DoubleType()) for c in V_COLS]
+    + [StructField("Amount", DoubleType()), StructField("Class", IntegerType())]
+)
+OUTPUT_COLS = ["tx_id", "event_time", "amount", "fraud_probability", "prediction", "label",
+               "kafka_partition", "kafka_offset", "batch_id", "processed_at"]
+
+
+def parse_events(kafka_df: DataFrame) -> DataFrame:
+    """Kafka records (binary key/value) -> one typed column per JSON field.
+    Messages that are not transactions (e.g. old smoke-test messages) are dropped."""
+    return (kafka_df
+            .select(F.from_json(F.col("value").cast("string"), EVENT_SCHEMA).alias("e"),
+                    F.col("partition").alias("kafka_partition"),
+                    F.col("offset").alias("kafka_offset"))
+            .select("e.*", "kafka_partition", "kafka_offset")
+            .where(F.col("tx_id").isNotNull() & F.col("Amount").isNotNull())
+            .withColumn("event_time", F.to_timestamp("event_time")))
+
+
+def score(events: DataFrame, model: PipelineModel, threshold: float) -> DataFrame:
+    """Apply the saved pipeline and turn P(fraud) into a 0/1 alert using the tuned threshold."""
+    return (model.transform(events)
+            .withColumn("fraud_probability", vector_to_array("probability")[1])
+            .withColumn("prediction", (F.col("fraud_probability") >= threshold).cast("int"))
+            .withColumnRenamed("Amount", "amount")
+            .withColumnRenamed("Class", "label"))
+
+
+def write_to_postgres(df: DataFrame) -> None:
+    df.write.jdbc(PG_URL, "predictions", mode="append", properties=PG_PROPS)
+
+
+def make_batch_writer(threshold: float):
+    def write_batch(batch_df: DataFrame, batch_id: int) -> None:
+        out = (batch_df
+               .withColumn("batch_id", F.lit(batch_id).cast("long"))
+               .withColumn("processed_at", F.current_timestamp())
+               .select(*OUTPUT_COLS)
+               .persist())
+        n = out.count()
+        if n == 0:
+            out.unpersist()
+            return
+
+        write_to_postgres(out)
+
+        c = out.agg(
+            F.sum("prediction").alias("alerts"),
+            F.sum(F.when((F.col("prediction") == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
+            F.sum(F.when((F.col("prediction") == 1) & (F.col("label") == 0), 1).otherwise(0)).alias("fp"),
+            F.sum(F.when((F.col("prediction") == 0) & (F.col("label") == 1), 1).otherwise(0)).alias("fn"),
+        ).first()
+        print(f"\n---------- Batch {batch_id}: {n} records | alerts={c.alerts} "
+              f"(TP={c.tp} FP={c.fp} FN={c.fn}) | threshold={threshold} ----------")
+        (out.orderBy(F.desc("fraud_probability"))
+            .select("tx_id", "kafka_partition", F.round("amount", 2).alias("amount"),
+                    F.round("fraud_probability", 4).alias("probability"), "prediction", "label")
+            .show(5, truncate=False))
+        out.unpersist()
+    return write_batch
+
+
+def main() -> None:
+    spark = (SparkSession.builder.appName("fraud-streaming")
+             .config("spark.sql.session.timeZone", "UTC")
+             .config("spark.sql.shuffle.partitions", "3")
+             .config("spark.ui.showConsoleProgress", "false")
+             .getOrCreate())
+    spark.sparkContext.setLogLevel("ERROR")
+
+    model = PipelineModel.load(str(MODEL_DIR))
+    meta = json.loads(METRICS_JSON.read_text())
+    threshold = float(meta["threshold"])
+    print(f"Loaded model '{meta['selected_model']}' (threshold {threshold}) from {MODEL_DIR}")
+    print(f"Reading topic '{KAFKA_TOPIC}' from {KAFKA_BOOTSTRAP} (startingOffsets={STARTING_OFFSETS}), "
+          f"trigger every {TRIGGER}, writing to {PG_URL}")
+
+    kafka_df = (spark.readStream.format("kafka")
+                .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
+                .option("subscribe", KAFKA_TOPIC)
+                .option("startingOffsets", STARTING_OFFSETS)
+                .option("groupIdPrefix", "group-a-spark")   # visible in Kafka UI -> Consumers
+                .option("maxOffsetsPerTrigger", 2000)        # back-pressure: max records per batch
+                .option("failOnDataLoss", "false")
+                .load())
+
+    scored = score(parse_events(kafka_df), model, threshold)
+
+    query = (scored.writeStream
+             .foreachBatch(make_batch_writer(threshold))
+             .option("checkpointLocation", CHECKPOINT)
+             .trigger(processingTime=TRIGGER)
+             .queryName("fraud-scoring")
+             .start())
+    print("Streaming query started. Spark UI: http://localhost:4040")
+    query.awaitTermination()
+
+
+if __name__ == "__main__":
+    main()

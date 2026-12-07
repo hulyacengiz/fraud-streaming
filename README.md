@@ -20,12 +20,13 @@ creditcard.csv ──► Producer ──► Kafka (3 brokers, KRaft) ──┬�
 
 | Path | Contents | Phase |
 |---|---|---|
-| `docker-compose.yml` | Kafka cluster, topic init, Kafka UI, Spark services | 1 ✅ |
+| `docker-compose.yml` | Kafka cluster, topic init, Kafka UI, PostgreSQL, Spark services | 1 ✅ |
 | `scripts/` | Helper and test scripts | 1 ✅ |
 | `data/` | Put `creditcard.csv` here (not committed) | 0 |
 | `model/` | Time-based split, offline training, evaluation | 2 ✅ |
-| `spark/` | Spark Docker image (Phase 2) + streaming consumer (Group A, Phase 4) | 2 ✅ / 4 |
-| `producer/` | CSV → Kafka JSON producer | 3 |
+| `spark/` | Spark Docker image (Phase 2) + streaming consumer (Group A, Phase 4) | 2 ✅ / 4 ✅ |
+| `db/` | PostgreSQL schema (`predictions`, `raw_events`) | 4 ✅ |
+| `producer/` | CSV → Kafka JSON producer | 3 ✅ |
 | `dashboard/` | Live dashboard | 5 |
 | `archiver/` | Raw event archive consumer (Group B) | 6 |
 
@@ -63,6 +64,23 @@ docker compose build spark-train            # ~5 min the first time
 docker compose run --rm spark-train         # models/fraud_pipeline + models/metrics.json
 ```
 
+### 5. Stream transactions to Kafka (Phase 3)
+```bash
+python producer/producer.py --limit 50 --rate 10     # quick test
+python producer/producer.py --rate 20                # full stream (Ctrl+C to stop)
+```
+Options: `--rate` messages/second, `--start` rows to skip, `--limit` max messages, `--dry-run` print only.
+
+### 6. Start the streaming consumer (Phase 4)
+```bash
+docker compose up -d postgres spark-streaming
+docker compose logs -f spark-streaming      # micro-batch summaries (Ctrl+C to stop following)
+python producer/producer.py --rate 20       # in a second terminal
+```
+- Spark UI: http://localhost:4040 (Structured Streaming tab: input rate, processing time)
+- Query the results:
+  `docker exec -it postgres psql -U fraud -d fraud -c "SELECT count(*), sum(prediction) FROM predictions;"`
+
 ### Stopping
 ```bash
 docker compose down        # keeps Kafka data
@@ -75,3 +93,9 @@ docker compose down -v     # also deletes Kafka data
 |---|---|
 | Host machine (Python scripts) | `localhost:29092,localhost:29093,localhost:29094` |
 | Inside the Docker network (Spark, etc.) | `kafka-1:19092,kafka-2:19092,kafka-3:19092` |
+
+| Service | URL / address |
+|---|---|
+| Kafka UI | http://localhost:8090 |
+| Spark UI | http://localhost:4040 |
+| PostgreSQL | `localhost:5433`, database/user/password `fraud` (local development only) |
