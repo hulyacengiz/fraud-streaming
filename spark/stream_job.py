@@ -4,6 +4,10 @@ Pipeline for every micro-batch (every 5 seconds):
   Kafka "events" --readStream--> parse JSON into columns --> MLlib pipeline (pre-processing + model)
   --> fraud_probability + prediction --foreachBatch--> PostgreSQL table "predictions" (+ console summary)
 
+Offsets: Spark's checkpoint is the source of truth. After each batch is stored, the processed offsets
+are ALSO committed to Kafka under the group "group-a-spark" — for monitoring only, so that Kafka tools
+(Kafka UI -> Consumers) can show consumer group A and its lag next to group B.
+
 The pre-processing steps live inside the saved pipeline (models/fraud_pipeline), so streaming data
 is transformed exactly like the training data. The decision threshold is read from models/metrics.json.
 
@@ -28,6 +32,7 @@ KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "events")
 STARTING_OFFSETS = os.getenv("STARTING_OFFSETS", "latest")      # "latest" or "earliest"
 TRIGGER = os.getenv("TRIGGER_INTERVAL", "5 seconds")
 CHECKPOINT = os.getenv("CHECKPOINT_DIR", "/checkpoints/predictions")
+MONITOR_GROUP_ID = os.getenv("MONITOR_GROUP_ID", "group-a-spark")
 PG_URL = os.getenv("PG_URL", "jdbc:postgresql://postgres:5432/fraud")
 PG_PROPS = {"user": os.getenv("PG_USER", "fraud"), "password": os.getenv("PG_PASSWORD", "fraud"),
             "driver": "org.postgresql.Driver"}
@@ -68,7 +73,28 @@ def write_to_postgres(df: DataFrame) -> None:
     df.write.jdbc(PG_URL, "predictions", mode="append", properties=PG_PROPS)
 
 
-def make_batch_writer(threshold: float):
+class OffsetReporter:
+    """Commits the offsets Spark has processed to Kafka under MONITOR_GROUP_ID (monitoring only).
+    Never stops the stream: any error is printed and ignored."""
+
+    def __init__(self) -> None:
+        from confluent_kafka import Consumer
+        self._consumer = Consumer({"bootstrap.servers": KAFKA_BOOTSTRAP, "group.id": MONITOR_GROUP_ID,
+                                   "enable.auto.commit": False, "client.id": "spark-offset-reporter"})
+
+    def report(self, out: DataFrame) -> None:
+        from confluent_kafka import TopicPartition
+        try:
+            last = out.groupBy("kafka_partition").agg(F.max("kafka_offset").alias("o")).collect()
+            # Kafka convention: the committed offset is the NEXT message to read -> last + 1
+            offsets = [TopicPartition(KAFKA_TOPIC, r.kafka_partition, r.o + 1) for r in last]
+            if offsets:
+                self._consumer.commit(offsets=offsets, asynchronous=False)
+        except Exception as e:  # noqa: BLE001  monitoring must never break the pipeline
+            print(f"(offset report skipped: {e})")
+
+
+def make_batch_writer(threshold: float, reporter: "OffsetReporter | None" = None):
     def write_batch(batch_df: DataFrame, batch_id: int) -> None:
         out = (batch_df
                .withColumn("batch_id", F.lit(batch_id).cast("long"))
@@ -81,6 +107,8 @@ def make_batch_writer(threshold: float):
             return
 
         write_to_postgres(out)
+        if reporter is not None:
+            reporter.report(out)
 
         c = out.agg(
             F.sum("prediction").alias("alerts"),
@@ -117,7 +145,7 @@ def main() -> None:
                 .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
                 .option("subscribe", KAFKA_TOPIC)
                 .option("startingOffsets", STARTING_OFFSETS)
-                .option("groupIdPrefix", "group-a-spark")   # visible in Kafka UI -> Consumers
+                .option("groupIdPrefix", "spark-kafka-source")
                 .option("maxOffsetsPerTrigger", 2000)        # back-pressure: max records per batch
                 .option("failOnDataLoss", "false")
                 .load())
@@ -125,7 +153,7 @@ def main() -> None:
     scored = score(parse_events(kafka_df), model, threshold)
 
     query = (scored.writeStream
-             .foreachBatch(make_batch_writer(threshold))
+             .foreachBatch(make_batch_writer(threshold, OffsetReporter()))
              .option("checkpointLocation", CHECKPOINT)
              .trigger(processingTime=TRIGGER)
              .queryName("fraud-scoring")

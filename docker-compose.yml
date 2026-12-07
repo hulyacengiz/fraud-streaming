@@ -152,7 +152,7 @@ services:
     environment:
       KAFKA_BOOTSTRAP: kafka-1:19092,kafka-2:19092,kafka-3:19092
       KAFKA_TOPIC: ${KAFKA_TOPIC}
-      STARTING_OFFSETS: latest
+      STARTING_OFFSETS: earliest       # first start: read everything already in the topic; afterwards the checkpoint decides
       PG_URL: jdbc:postgresql://postgres:5432/${PG_DB}
       PG_USER: ${PG_USER}
       PG_PASSWORD: ${PG_PASSWORD}
@@ -186,6 +186,44 @@ services:
       - grafana-data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  # Phase 6: Consumer Group B — archives every raw event to PostgreSQL, independently of Spark
+  archiver:
+    build: { context: ., dockerfile: docker/apps.Dockerfile }
+    image: fraud-apps:latest
+    container_name: archiver
+    restart: unless-stopped
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    working_dir: /app
+    volumes:
+      - ./:/app
+    environment:
+      KAFKA_BOOTSTRAP: kafka-1:19092,kafka-2:19092,kafka-3:19092
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+      PG_DSN: postgresql://${PG_USER}:${PG_PASSWORD}@postgres:5432/${PG_DB}
+    command: ["python", "archiver/archiver.py"]
+
+  # Phase 6: the producer as a container (profile "demo"), so the whole system starts with one command:
+  #   docker compose --profile demo up -d
+  producer:
+    build: { context: ., dockerfile: docker/apps.Dockerfile }
+    image: fraud-apps:latest
+    container_name: producer
+    profiles: ["demo"]
+    restart: "no"
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      spark-streaming: { condition: service_started }
+      archiver: { condition: service_started }
+    working_dir: /app
+    volumes:
+      - ./:/app
+    environment:
+      KAFKA_BOOTSTRAP: kafka-1:19092,kafka-2:19092,kafka-3:19092
+      KAFKA_TOPIC: ${KAFKA_TOPIC}
+    command: ["python", "producer/producer.py", "--rate", "${PRODUCER_RATE}"]
 
 volumes:
   kafka1-data:
