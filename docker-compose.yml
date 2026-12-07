@@ -1,0 +1,119 @@
+# Real-Time Fraud Detection — infrastructure
+# 3-broker Kafka cluster in KRaft mode (no ZooKeeper); topic "events": 3 partitions, replication factor 2
+#
+# Bootstrap servers:
+#   - From inside the Docker network (Spark, archiver, ...): kafka-1:19092,kafka-2:19092,kafka-3:19092
+#   - From the host machine (Python scripts):                 localhost:29092,localhost:29093,localhost:29094
+
+x-kafka-common: &kafka-common
+  image: apache/kafka:4.1.0
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 > /dev/null 2>&1"]
+    interval: 10s
+    timeout: 10s
+    retries: 12
+    start_period: 20s
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+  KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+services:
+  kafka-1:
+    <<: *kafka-common
+    container_name: kafka-1
+    hostname: kafka-1
+    ports:
+      - "29092:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:19092,PLAINTEXT_HOST://localhost:29092
+    volumes:
+      - kafka1-data:/var/lib/kafka/data
+
+  kafka-2:
+    <<: *kafka-common
+    container_name: kafka-2
+    hostname: kafka-2
+    ports:
+      - "29093:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:19092,PLAINTEXT_HOST://localhost:29093
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+
+  kafka-3:
+    <<: *kafka-common
+    container_name: kafka-3
+    hostname: kafka-3
+    ports:
+      - "29094:9092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:19092,PLAINTEXT_HOST://localhost:29094
+    volumes:
+      - kafka3-data:/var/lib/kafka/data
+
+  # One-shot job: creates the "events" topic, prints its layout, then exits
+  kafka-init:
+    image: apache/kafka:4.1.0
+    container_name: kafka-init
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:19092 \
+          --create --if-not-exists --topic ${KAFKA_TOPIC} \
+          --partitions 3 --replication-factor 2
+        echo "---- Topic details ----"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:19092 --describe --topic ${KAFKA_TOPIC}
+    restart: "no"
+
+  # Web UI for topics, partitions, consumer groups and messages
+  kafka-ui:
+    image: kafbat/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      kafka-1: { condition: service_healthy }
+    ports:
+      - "8090:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: fraud-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:19092,kafka-2:19092,kafka-3:19092
+
+  # Phase 2: offline model training (one-shot) -> docker compose run --rm spark-train
+  spark-train:
+    build: ./spark
+    image: fraud-spark:latest
+    container_name: spark-train
+    profiles: ["tools"]
+    working_dir: /app
+    volumes:
+      - ./:/app
+    environment:
+      PYSPARK_SUBMIT_ARGS: "--driver-memory 3g pyspark-shell"
+    command: ["python", "model/train.py"]
+
+volumes:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:

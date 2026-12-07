@@ -1,0 +1,18 @@
+# Dataset is large (~150 MB) — not committed
+data/*.csv
+data/*.zip
+data/splits/
+
+# Spark outputs
+output/
+checkpoints/
+models/*/
+spark-warehouse/
+metastore_db/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
