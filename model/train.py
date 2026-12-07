@@ -3,9 +3,10 @@
 Steps ("Train offline, predict on the stream"):
   1. Split      : history.csv is split by time -> train (80%) / test (20%)
   2. Pre-process: INSIDE the pipeline -> SQLTransformer (log_amount, hour) + VectorAssembler + StandardScaler
-  3. Train      : Logistic Regression and Random Forest with class weights (weightCol)
+  3. Train      : 3 algorithms (Logistic Regression, Random Forest, GBT)
+                  x 2 class-weighting strategies (balanced, sqrt) = 6 candidates
   4. Evaluate   : ROC-AUC, PR-AUC, precision, recall, F1 on the test set (+ decision threshold selection)
-  5. Save model : best pipeline -> models/fraud_pipeline, metrics -> models/metrics.json
+  5. Save model : best pipeline (by PR-AUC) -> models/fraud_pipeline, metrics -> models/metrics.json
 
 Usage:
     docker compose run --rm spark-train
@@ -15,7 +16,7 @@ import time
 from pathlib import Path
 
 from pyspark.ml import Pipeline
-from pyspark.ml.classification import LogisticRegression, RandomForestClassifier
+from pyspark.ml.classification import GBTClassifier, LogisticRegression, RandomForestClassifier
 from pyspark.ml.evaluation import BinaryClassificationEvaluator
 from pyspark.ml.feature import SQLTransformer, StandardScaler, VectorAssembler
 from pyspark.ml.functions import vector_to_array
@@ -47,13 +48,30 @@ def build_pipeline(classifier) -> Pipeline:
 
 
 def add_class_weights(df):
-    """Imbalanced data: give fraud samples (the rare class) a higher weight."""
-    n = df.count()
+    """Imbalanced data: give fraud samples (the rare class) a higher weight.
+
+    Two strategies are compared (normal transactions always have weight 1):
+      - balanced : fraud weight = n_normal / n_fraud        (both classes count equally in total)
+      - sqrt     : fraud weight = sqrt(n_normal / n_fraud)  (softer; fewer false alarms)
+    """
     n_fraud = df.filter("Class = 1").count()
-    w_fraud = n / (2.0 * n_fraud)
-    w_normal = n / (2.0 * (n - n_fraud))
-    print(f"Class weights -> normal: {w_normal:.3f}  fraud: {w_fraud:.1f}")
-    return df.withColumn("weight", F.when(F.col("Class") == 1, w_fraud).otherwise(w_normal))
+    ratio = (df.count() - n_fraud) / n_fraud
+    weights = {"balanced": ratio, "sqrt": ratio ** 0.5}
+    print("Fraud weights -> " + "  ".join(f"{k}: {v:.1f}" for k, v in weights.items()))
+    for name, w in weights.items():
+        df = df.withColumn(f"w_{name}", F.when(F.col("Class") == 1, w).otherwise(1.0))
+    return df, weights
+
+
+def make_classifier(algo: str, weight_col: str):
+    common = dict(labelCol="Class", featuresCol="features", weightCol=weight_col)
+    if algo == "logistic_regression":
+        return LogisticRegression(maxIter=100, regParam=0.01, **common)
+    if algo == "random_forest":
+        return RandomForestClassifier(numTrees=100, maxDepth=8, seed=42, **common)
+    if algo == "gbt":
+        return GBTClassifier(maxIter=60, maxDepth=5, stepSize=0.1, seed=42, **common)
+    raise ValueError(algo)
 
 
 def evaluate(pred_df) -> dict:
@@ -87,41 +105,47 @@ def main() -> None:
              .config("spark.sql.shuffle.partitions", "8")
              .config("spark.ui.showConsoleProgress", "false")
              .getOrCreate())
-    spark.sparkContext.setLogLevel("WARN")
+    spark.sparkContext.setLogLevel("ERROR")
 
     # ---- 1. Data + time-based train/test split ----
     df = spark.read.csv(str(HISTORY_CSV), header=True, inferSchema=True)
     df = df.withColumn("Class", F.col("Class").cast("double"))
     cut_time = df.approxQuantile("Time", [1 - TEST_RATIO], 0.001)[0]
-    train = add_class_weights(df.filter(F.col("Time") < cut_time)).cache()
+    train, weights = add_class_weights(df.filter(F.col("Time") < cut_time))
+    train = train.cache()
     test = df.filter(F.col("Time") >= cut_time).cache()
     print(f"Train: {train.count():,} rows | Test: {test.count():,} rows | split at Time = {cut_time:,.0f} s")
 
     # ---- 2-4. Train and compare models ----
-    candidates = {
-        "logistic_regression": LogisticRegression(
-            labelCol="Class", featuresCol="features", weightCol="weight", maxIter=100, regParam=0.01),
-        "random_forest": RandomForestClassifier(
-            labelCol="Class", featuresCol="features", weightCol="weight",
-            numTrees=100, maxDepth=8, seed=42),
-    }
     results, models = {}, {}
-    for name, clf in candidates.items():
-        t0 = time.time()
-        model = build_pipeline(clf).fit(train)
-        m = evaluate(model.transform(test))
-        m["train_seconds"] = round(time.time() - t0, 1)
-        results[name], models[name] = m, model
+    for algo in ["logistic_regression", "random_forest", "gbt"]:
+        for weighting in weights:
+            name = f"{algo}__{weighting}"
+            t0 = time.time()
+            model = build_pipeline(make_classifier(algo, f"w_{weighting}")).fit(train)
+            m = evaluate(model.transform(test))
+            m.update(algorithm=algo, weighting=weighting, fraud_weight=round(weights[weighting], 2),
+                     train_seconds=round(time.time() - t0, 1))
+            results[name], models[name] = m, model
+            b = m["best_threshold"]
+            print(f"[{name:30s}] ROC-AUC={m['roc_auc']:.4f}  PR-AUC={m['pr_auc']:.4f}  "
+                  f"F1={b['f1']:.4f} @ {b['threshold']:.2f}  ({m['train_seconds']} s)")
+
+    # ---- Comparison table (sorted by PR-AUC) ----
+    print(f"\n{'model':32s}{'ROC-AUC':>9s}{'PR-AUC':>9s}{'thr':>6s}{'prec':>7s}{'recall':>8s}"
+          f"{'F1':>7s}{'TP':>5s}{'FP':>5s}{'FN':>5s}")
+    for name, m in sorted(results.items(), key=lambda kv: -kv[1]["pr_auc"]):
         b = m["best_threshold"]
-        print(f"\n[{name}]  ROC-AUC={m['roc_auc']}  PR-AUC={m['pr_auc']}  ({m['train_seconds']} s)")
-        print(f"   best threshold={b['threshold']}  precision={b['precision']}  recall={b['recall']}  "
-              f"F1={b['f1']}  (TP={b['tp']} FP={b['fp']} FN={b['fn']})")
+        print(f"{name:32s}{m['roc_auc']:9.4f}{m['pr_auc']:9.4f}{b['threshold']:6.2f}{b['precision']:7.3f}"
+              f"{b['recall']:8.3f}{b['f1']:7.3f}{b['tp']:5d}{b['fp']:5d}{b['fn']:5d}")
 
     # ---- 5. Save the best model (by PR-AUC) ----
     best_name = max(results, key=lambda k: results[k]["pr_auc"])
     models[best_name].write().overwrite().save(str(MODEL_DIR))
     summary = {
         "selected_model": best_name,
+        "selected_algorithm": results[best_name]["algorithm"],
+        "selected_weighting": results[best_name]["weighting"],
         "selection_metric": "pr_auc",
         "threshold": results[best_name]["best_threshold"]["threshold"],
         "features": FEATURES,
