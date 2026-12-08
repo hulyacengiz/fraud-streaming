@@ -5,6 +5,7 @@ Usage:
     python scripts/smoke_test.py
 """
 import json
+import os
 import sys
 import time
 import uuid
@@ -12,7 +13,7 @@ import uuid
 from confluent_kafka import Consumer, Producer
 from confluent_kafka.admin import AdminClient
 
-BOOTSTRAP = "localhost:29092,localhost:29093,localhost:29094"
+BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:29092,localhost:29093,localhost:29094")
 TOPIC = "events"
 N_MESSAGES = 9
 
@@ -57,7 +58,7 @@ def consume(run_id: str) -> None:
     print(f"{len(seen)}/{N_MESSAGES} messages read back, partitions used: {parts}")
     if len(seen) != N_MESSAGES:
         sys.exit("ERROR: not all messages could be read back.")
-    print("OK.")
+    print("OK — Phase 1 complete.")
 
 
 if __name__ == "__main__":

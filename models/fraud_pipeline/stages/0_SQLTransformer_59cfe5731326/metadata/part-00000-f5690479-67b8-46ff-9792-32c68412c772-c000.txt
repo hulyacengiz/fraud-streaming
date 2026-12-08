@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.SQLTransformer","timestamp":1796680746096,"sparkVersion":"4.1.4","uid":"SQLTransformer_59cfe5731326","paramMap":{"statement":"\n        SELECT *,\n               LOG1P(Amount)                          AS log_amount,\n               CAST(FLOOR(Time / 3600) % 24 AS DOUBLE) AS hour\n        FROM __THIS__\n    "},"defaultParamMap":{}}

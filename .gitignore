@@ -3,10 +3,9 @@ data/*.csv
 data/*.zip
 data/splits/
 
-# Spark outputs
+# Spark outputs (the trained model in models/ IS committed, so the project runs without retraining)
 output/
 checkpoints/
-models/*/
 spark-warehouse/
 metastore_db/
 
