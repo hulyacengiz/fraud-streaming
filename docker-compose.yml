@@ -17,19 +17,23 @@ x-kafka-common: &kafka-common
     retries: 12
     start_period: 20s
 
+# Settings shared by the 3 brokers
 x-kafka-env: &kafka-env
   CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+  # KRaft: every node is both a broker (stores data) and a controller (manages the cluster);
+  # the 3 controllers vote, so the cluster keeps working with 2 of 3 nodes
   KAFKA_PROCESS_ROLES: broker,controller
   KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
   KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
   KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
   KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+  # 19092 = traffic inside the Docker network, 9093 = controller votes, 9092 = mapped to the host
   KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
   KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
   KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
   KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
   KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"   # topics are created on purpose by kafka-init only
   KAFKA_LOG_DIRS: /var/lib/kafka/data
 
 services:
@@ -44,7 +48,7 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:19092,PLAINTEXT_HOST://localhost:${KAFKA_HOST_PORT_1:-29092}
     volumes:
-      - kafka1-data:/var/lib/kafka/data
+      - kafka1-data:/var/lib/kafka/data       # named volume: messages survive a container restart
 
   kafka-2:
     <<: *kafka-common
@@ -85,7 +89,7 @@ services:
       - |
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:19092 \
           --create --if-not-exists --topic ${KAFKA_TOPIC} \
-          --partitions 3 --replication-factor 2
+          --partitions 3 --replication-factor 2   # 3 parts, each stored on 2 brokers (leader + follower)
         echo "---- Topic details ----"
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:19092 --describe --topic ${KAFKA_TOPIC}
     restart: "no"
@@ -127,8 +131,8 @@ services:
     ports:
       - "${PG_HOST_PORT:-5433}:5432"
     volumes:
-      - pg-data:/var/lib/postgresql/data
-      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - pg-data:/var/lib/postgresql/data                          # tables are kept between restarts
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro  # creates the tables on the first start
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
       interval: 5s
@@ -141,6 +145,7 @@ services:
     image: fraud-spark:latest
     container_name: fraud-spark-streaming
     restart: on-failure
+    # Start only after the topic exists and PostgreSQL is ready
     depends_on:
       kafka-init: { condition: service_completed_successfully }
       postgres: { condition: service_healthy }
@@ -148,7 +153,7 @@ services:
     ports:
       - "${SPARK_UI_PORT:-4040}:4040"     # Spark UI
     volumes:
-      - ./:/app
+      - ./:/app                             # bind mount: the code and the saved model in models/ come from the project folder
       - spark-ivy:/opt/ivy                  # cache for downloaded connector jars
       - spark-checkpoints:/checkpoints      # streaming offsets/state
     environment:
@@ -158,6 +163,7 @@ services:
       PG_URL: jdbc:postgresql://postgres:5432/${PG_DB}
       PG_USER: ${PG_USER}
       PG_PASSWORD: ${PG_PASSWORD}
+      # Spark's Kafka connector and PostgreSQL JDBC driver are downloaded on the first start (cached in spark-ivy)
       PYSPARK_SUBMIT_ARGS: >-
         --driver-memory 2g
         --conf spark.jars.ivy=/opt/ivy
@@ -225,8 +231,10 @@ services:
     environment:
       KAFKA_BOOTSTRAP: kafka-1:19092,kafka-2:19092,kafka-3:19092
       KAFKA_TOPIC: ${KAFKA_TOPIC}
+    # Sends data/splits/stream.csv at PRODUCER_RATE messages per second (20, set in .env)
     command: ["python", "producer/producer.py", "--rate", "${PRODUCER_RATE}"]
 
+# Named volumes: data managed by Docker that survives "down" (deleted only by "down -v")
 volumes:
   kafka1-data:
   kafka2-data:

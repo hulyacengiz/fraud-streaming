@@ -19,6 +19,7 @@ N_MESSAGES = 9
 
 
 def check_cluster() -> None:
+    # Lists the brokers and, for each partition of "events", its leader, replicas and in-sync replicas
     admin = AdminClient({"bootstrap.servers": BOOTSTRAP})
     md = admin.list_topics(timeout=10)
     print(f"Brokers: {len(md.brokers)}  ->  {sorted(b.id for b in md.brokers.values())}")
@@ -38,6 +39,7 @@ def produce(run_id: str) -> None:
 
 
 def consume(run_id: str) -> None:
+    # A fresh consumer group per run, reading from the beginning, so the test messages are read back
     consumer = Consumer({
         "bootstrap.servers": BOOTSTRAP,
         "group.id": f"smoke-test-{run_id}",

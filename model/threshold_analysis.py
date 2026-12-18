@@ -36,6 +36,7 @@ TEXT, TEXT_2, GRID = "#191919", "#666666", "#e6e6e6"
 
 def metrics_at(rows, threshold):
     """rows: list of (probability, label). Returns counts + precision/recall/F1 at one threshold."""
+    # TP = caught fraud, FP = false alarm, FN = missed fraud
     tp = sum(1 for p, y in rows if p >= threshold and y == 1)
     fp = sum(1 for p, y in rows if p >= threshold and y == 0)
     fn = sum(1 for p, y in rows if p < threshold and y == 1)
@@ -60,6 +61,8 @@ def load_live(thresholds):
     try:
         import psycopg
         with psycopg.connect(PG_DSN, connect_timeout=5) as conn:
+            # One row per transaction (latest score if a tx_id was scored more than once),
+            # with the true label so precision/recall can be measured on the live stream
             rows = conn.execute("""
                 SELECT DISTINCT ON (tx_id) fraud_probability, label
                 FROM predictions WHERE label IS NOT NULL
@@ -120,6 +123,7 @@ def print_table(name, table):
 
 
 def main() -> None:
+    # Offline test-set results come from metrics.json (no retraining needed)
     meta = json.loads(METRICS_JSON.read_text())
     selected = meta["threshold"]
     test_table = clean(meta["models"][meta["selected_model"]]["by_threshold"])

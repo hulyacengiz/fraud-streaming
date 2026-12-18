@@ -30,11 +30,14 @@ def main() -> None:
 
     t_idx = header.index("Time")
     c_idx = header.index("Class")
+    # Sort by time (oldest first) instead of shuffling: the model must learn from the past only
     rows.sort(key=lambda r: float(r[t_idx]))  # already sorted, but make sure
 
+    # Cut at 70%: everything before is history (training + test), everything after is the stream
     cut = int(len(rows) * HISTORY_RATIO)
     parts = {"history": rows[:cut], "stream": rows[cut:]}
 
+    # Write each part to its own CSV and print a summary (rows, frauds, time range)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     print(f"Total: {len(rows):,} rows")
     for name, part in parts.items():

@@ -38,12 +38,14 @@ PG_PROPS = {"user": os.getenv("PG_USER", "fraud"), "password": os.getenv("PG_PAS
             "driver": "org.postgresql.Driver"}
 
 V_COLS = [f"V{i}" for i in range(1, 29)]
+# Expected structure of one Kafka message (the JSON sent by the producer), with a type for every field
 EVENT_SCHEMA = StructType(
     [StructField("tx_id", StringType()), StructField("event_time", StringType()),
      StructField("Time", DoubleType())]
     + [StructField(c, DoubleType()) for c in V_COLS]
     + [StructField("Amount", DoubleType()), StructField("Class", IntegerType())]
 )
+# Columns written to the PostgreSQL table "predictions" (see db/init.sql)
 OUTPUT_COLS = ["tx_id", "event_time", "amount", "fraud_probability", "prediction", "label",
                "kafka_partition", "kafka_offset", "batch_id", "processed_at"]
 
@@ -51,6 +53,8 @@ OUTPUT_COLS = ["tx_id", "event_time", "amount", "fraud_probability", "prediction
 def parse_events(kafka_df: DataFrame) -> DataFrame:
     """Kafka records (binary key/value) -> one typed column per JSON field.
     Messages that are not transactions (e.g. old smoke-test messages) are dropped."""
+    # Kafka delivers the value as bytes: cast to string, parse the JSON with the schema,
+    # and keep the message's Kafka address (partition + offset) next to its fields
     return (kafka_df
             .select(F.from_json(F.col("value").cast("string"), EVENT_SCHEMA).alias("e"),
                     F.col("partition").alias("kafka_partition"),
@@ -62,6 +66,9 @@ def parse_events(kafka_df: DataFrame) -> DataFrame:
 
 def score(events: DataFrame, model: PipelineModel, threshold: float) -> DataFrame:
     """Apply the saved pipeline and turn P(fraud) into a 0/1 alert using the tuned threshold."""
+    # >>> Scoring: transform() runs all pipeline stages (log_amount/hour -> 30-feature vector ->
+    # scaling -> Random Forest). "probability" is [P(normal), P(fraud)]; index 1 is P(fraud).
+    # Alert (prediction = 1) when P(fraud) >= threshold (0.5). Class is kept only as "label".
     return (model.transform(events)
             .withColumn("fraud_probability", vector_to_array("probability")[1])
             .withColumn("prediction", (F.col("fraud_probability") >= threshold).cast("int"))
@@ -70,6 +77,7 @@ def score(events: DataFrame, model: PipelineModel, threshold: float) -> DataFram
 
 
 def write_to_postgres(df: DataFrame) -> None:
+    # Append the batch's rows to the "predictions" table over JDBC
     df.write.jdbc(PG_URL, "predictions", mode="append", properties=PG_PROPS)
 
 
@@ -95,7 +103,9 @@ class OffsetReporter:
 
 
 def make_batch_writer(threshold: float, reporter: "OffsetReporter | None" = None):
+    # Called by foreachBatch once per micro-batch (every 5 s, ~100 transactions at 20 msg/s)
     def write_batch(batch_df: DataFrame, batch_id: int) -> None:
+        # Add the batch number and the processing time (latency = processed_at - event_time)
         out = (batch_df
                .withColumn("batch_id", F.lit(batch_id).cast("long"))
                .withColumn("processed_at", F.current_timestamp())
@@ -106,10 +116,12 @@ def make_batch_writer(threshold: float, reporter: "OffsetReporter | None" = None
             out.unpersist()
             return
 
+        # 1) store the predictions, 2) report the processed offsets to Kafka (monitoring only)
         write_to_postgres(out)
         if reporter is not None:
             reporter.report(out)
 
+        # Console summary of the batch: alerts and TP/FP/FN against the true label
         c = out.agg(
             F.sum("prediction").alias("alerts"),
             F.sum(F.when((F.col("prediction") == 1) & (F.col("label") == 1), 1).otherwise(0)).alias("tp"),
@@ -134,6 +146,7 @@ def main() -> None:
              .getOrCreate())
     spark.sparkContext.setLogLevel("ERROR")
 
+    # Load the model trained offline (no training here) and the decision threshold chosen on the test set
     model = PipelineModel.load(str(MODEL_DIR))
     meta = json.loads(METRICS_JSON.read_text())
     threshold = float(meta["threshold"])
@@ -141,6 +154,7 @@ def main() -> None:
     print(f"Reading topic '{KAFKA_TOPIC}' from {KAFKA_BOOTSTRAP} (startingOffsets={STARTING_OFFSETS}), "
           f"trigger every {TRIGGER}, writing to {PG_URL}")
 
+    # >>> Read the Kafka topic "events" (all 3 partitions) as an unbounded streaming table
     kafka_df = (spark.readStream.format("kafka")
                 .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
                 .option("subscribe", KAFKA_TOPIC)
@@ -152,6 +166,8 @@ def main() -> None:
 
     scored = score(parse_events(kafka_df), model, threshold)
 
+    # Start the query: a micro-batch every 5 s, written by write_batch. The checkpoint stores which
+    # offsets were processed, so after a restart Spark continues where it stopped (no message skipped).
     query = (scored.writeStream
              .foreachBatch(make_batch_writer(threshold, OffsetReporter()))
              .option("checkpointLocation", CHECKPOINT)

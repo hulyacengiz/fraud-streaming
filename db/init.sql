@@ -10,10 +10,11 @@ CREATE TABLE IF NOT EXISTS predictions (
     prediction        INTEGER          NOT NULL,   -- 1 = fraud alert (probability >= threshold)
     label             INTEGER,                     -- true class from the dataset (for live evaluation)
     kafka_partition   INTEGER          NOT NULL,
-    kafka_offset      BIGINT           NOT NULL,
+    kafka_offset      BIGINT           NOT NULL,   -- partition + offset = the message's address in Kafka
     batch_id          BIGINT           NOT NULL,   -- Spark micro-batch id
     processed_at      TIMESTAMPTZ      NOT NULL    -- when Spark scored the transaction
 );
+-- Indexes speed up the Grafana queries, which all filter on event_time (last 15 minutes)
 CREATE INDEX IF NOT EXISTS idx_predictions_event_time ON predictions (event_time);
 CREATE INDEX IF NOT EXISTS idx_predictions_alerts     ON predictions (event_time) WHERE prediction = 1;
 

@@ -16,4 +16,5 @@ ENV JAVA_HOME=/usr/lib/jvm/default-java \
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
+# The project code is NOT copied into the image: docker-compose mounts the project folder at /app
 WORKDIR /app

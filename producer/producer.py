@@ -49,9 +49,13 @@ def parse_args() -> argparse.Namespace:
 
 def to_message(row: dict, row_no: int) -> tuple[str, dict]:
     """Convert one CSV row to (key, JSON-serialisable value)."""
+    # Transaction id from the row number (row 1734 -> "tx-001734"); also used as the message key
     tx_id = f"tx-{row_no:06d}"
+    # event_time = the moment the message is sent (UTC); Spark uses it to measure end-to-end latency
     value = {"tx_id": tx_id,
              "event_time": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+    # Copy every CSV column (Time, V1..V28, Amount, Class) as a number.
+    # Class is the true label: the model never uses it, it is only for live evaluation.
     for col, raw in row.items():
         raw = raw.strip().strip('"')
         value[col] = int(float(raw)) if col == "Class" else float(raw)
@@ -68,6 +72,7 @@ class Stats:
 
     def delivery_report(self, err, msg) -> None:
         """Called by the Kafka client once the broker confirms (or rejects) a message."""
+        # failed=0 at the end means no message was lost; partitions shows the P0/P1/P2 spread
         if err is not None:
             self.failed += 1
             print(f"  delivery failed for {msg.key()}: {err}", file=sys.stderr)
@@ -91,11 +96,12 @@ def main() -> None:
     producer = None
     if not args.dry_run:
         from confluent_kafka import Producer  # imported here so --dry-run works without Kafka
+        # Reliability settings: acks=all -> no message is lost, idempotence -> no message is duplicated
         producer = Producer({
             "bootstrap.servers": args.bootstrap,
             "acks": "all",                  # wait until all in-sync replicas have the message
             "enable.idempotence": True,     # no duplicates on retry
-            "linger.ms": 5,
+            "linger.ms": 5,                 # wait up to 5 ms to send messages in small batches
             "client.id": "fraud-producer",
         })
         try:  # fail fast if Kafka is not reachable or the topic is missing
@@ -109,12 +115,13 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: stop.update(flag=True))  # Ctrl+C -> clean shutdown
 
     stats = Stats()
-    interval = 1.0 / args.rate
+    interval = 1.0 / args.rate          # e.g. 20 msg/s -> one message every 0.05 s
     next_send = time.perf_counter()
     mode = "DRY RUN" if args.dry_run else f"topic '{args.topic}' @ {args.bootstrap}"
     print(f"Producing from {args.csv.name} -> {mode}  |  rate={args.rate}/s  start={args.start}  "
           f"limit={args.limit or 'all'}  (Ctrl+C to stop)")
 
+    # Main loop: read stream.csv row by row and publish each row to Kafka
     with args.csv.open(newline="") as f:
         for row_no, row in enumerate(csv.DictReader(f)):
             if row_no < args.start:
@@ -126,6 +133,8 @@ def main() -> None:
             if args.dry_run:
                 print(json.dumps(value))
             else:
+                # >>> Publish to Kafka: topic "events", key = tx_id (Kafka picks the partition
+                # from the key's hash), value = the transaction as JSON
                 producer.produce(args.topic, key=key, value=json.dumps(value),
                                  on_delivery=stats.delivery_report)
                 producer.poll(0)  # serve delivery callbacks
@@ -145,6 +154,7 @@ def main() -> None:
             else:
                 next_send = time.perf_counter()
 
+    # Wait until every buffered message has been delivered before exiting
     if producer is not None:
         remaining = producer.flush(10)
         if remaining:
